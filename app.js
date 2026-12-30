@@ -1924,6 +1924,7 @@ function routeToModule(key) {
   }
   render();
   if (key === "insurance") loadInsuranceWorkspace();
+  if (key === "campaigns" && marketingQueueOwnerKey()) marketingDraftRequest();
 }
 
 function formatDate(value) {
@@ -8050,6 +8051,7 @@ function render() {
     && ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
     && (!state.firebase.enabled || isLocalSmokePreview());
   if (!state.authSession && !localPreviewAllowed) {
+    marketingDraftView();
     app.className = "app-root auth-shell";
     app.innerHTML = renderAuthGate();
     emergencyMonitor.detach();
@@ -8523,6 +8525,7 @@ function renderScreen(module) {
     </section>
     ${module.key === "daily" ? renderDashboardSummary() : ""}
     ${usesStandardsAI(module) ? renderStandardsAI(module) : ""}
+    ${module.key === "campaigns" ? renderMarketingDraftQueue() : ""}
     ${module.key === "daily" ? "" : renderModuleWorkbench(module)}
     ${module.key === "dispatch" && ["super_admin", "business_owner"].includes(currentRoleId()) ? '<section class="emergency-monitor" data-emergency-monitor></section>' : ""}
     ${renderQueue(module.key)}
@@ -9583,6 +9586,49 @@ function renderModuleRecordCard(record, activeModuleKey) {
   `;
 }
 
+// Server-backed owner-only draft review. Never stored in browser workspace caches.
+let marketingDraftUi = { ownerKey:"", queue:null, busy:false, error:"" };
+function marketingQueueOwnerKey() {
+  const session=state.authSession;
+  return session?.roleId === "super_admin" && canDo("viewGlobalIndexes") && session.uid && session.companyId && isModuleAllowedByAccess("campaigns")
+    ? String(session.companyId)+":"+String(session.uid) : "";
+}
+function marketingDraftView() {
+  const ownerKey=marketingQueueOwnerKey();
+  if(marketingDraftUi.ownerKey!==ownerKey) marketingDraftUi={ownerKey,queue:null,busy:false,error:""};
+  return marketingDraftUi;
+}
+async function marketingDraftRequest(command=null) {
+  const ui=marketingDraftView(); if(!ui.ownerKey || ui.busy) return;
+  const ownerKey=ui.ownerKey;
+  if(command && !ui.queue) return;
+  ui.busy=true;ui.error="";render();
+  try {
+    const result=await apiRequest("/api/marketing-drafts",command?{method:"POST",body:JSON.stringify({...command,expectedRevision:ui.queue.revision})}:{method:"GET",cache:"no-store"});
+    if(marketingQueueOwnerKey()!==ownerKey || marketingDraftUi!==ui) return;
+    ui.queue=result.queue;
+  } catch(error) {
+    if(marketingQueueOwnerKey()!==ownerKey || marketingDraftUi!==ui) return;
+    ui.error=error.message || "Refresh the latest queue before retrying.";
+    // An uncertain save must be read back before another mutation.
+    if(command) ui.queue=null;
+  } finally {if(marketingQueueOwnerKey()===ownerKey && marketingDraftUi===ui){ui.busy=false;render();}}
+}
+function marketingOptions(values,disabledKeys=[]) {
+  return Object.entries(values || {}).map(([key,label])=>'<option value="'+escapeHtml(key)+'"'+(disabledKeys.includes(key)?' disabled':'')+'>'+escapeHtml(label)+'</option>').join("");
+}
+function renderMarketingDraftQueue() {
+  const ui=marketingDraftView();if(!ui.ownerKey)return "";
+  const q=ui.queue, disabled=ui.busy?' disabled':'';
+  const controls=q?'<form class="workbench-form" data-form="marketing-create"><label><span>Topic</span><select name="topic" required>'+marketingOptions(q.options.topics)+'</select></label><label><span>Audience (no personal data)</span><select name="audience" required>'+marketingOptions(q.options.audiences,q.suppressions)+'</select></label><label><span>Content format</span><select name="channel" required>'+marketingOptions(q.options.channels)+'</select></label><button type="submit"'+disabled+'>Create internal draft</button></form><form class="workbench-form" data-form="marketing-suppress"><label><span>Suppress an entire audience from draft generation</span><select name="audience" required>'+marketingOptions(q.options.audiences,q.suppressions)+'</select></label><button type="submit"'+disabled+'>Record audience opt-out / suppression</button></form>':"";
+  const cards=(q?.drafts||[]).map(d=>{
+    const id=escapeHtml(d.id), status=escapeHtml(d.status);
+    const review=d.status==="draft"?'<button type="button" data-action="marketing-review" data-id="'+id+'"'+disabled+'>Request owner review</button>':"";
+    const decision=d.status==="review_requested"?'<button type="button" data-action="marketing-approve" data-id="'+id+'"'+disabled+'>Approve internal draft only</button><button type="button" data-action="marketing-reject" data-id="'+id+'"'+disabled+'>Reject</button>':"";
+    return '<article class="module-record-card"><h3>'+escapeHtml(d.title)+'</h3><p>'+status+' | Template draft | No sending</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%">'+escapeHtml(d.body)+'</pre><small>Revision '+q.revision+' | Public source: '+escapeHtml(d.source)+'</small><div class="card-actions">'+review+decision+'</div></article>';
+  }).join("");
+  return '<section class="panel"><div class="panel-head"><div><h2>AI Marketing — internal draft and approval queue</h2><p>Draft generation uses approved public-service templates. External AI providers, sends, ad spend and publishing are disabled. Internal approval is not authorization to dispatch.</p></div><button type="button" data-action="marketing-refresh"'+disabled+'>Refresh secure queue</button></div>'+(ui.error?'<p role="alert">'+escapeHtml(ui.error)+'</p>':'')+(ui.busy?'<p role="status">Reading or saving secure queue…</p>':'')+controls+(q?'<p>Queue revision '+q.revision+' | '+q.drafts.length+' drafts | '+q.suppressions.length+' suppressed audiences | '+q.events.length+' audit events</p><div class="module-record-grid">'+(cards||'<p>No internal drafts yet.</p>')+'</div>':'<p>Load the authenticated server queue to begin.</p>')+'</section>';
+}
 function renderModuleWorkbench(module) {
   const config = moduleWorkbenchConfig(module);
   const recentRecords = moduleRecordsFor(module.key).slice(0, 6);
@@ -13148,6 +13194,13 @@ document.addEventListener("click", (event) => {
     return blockUnavailableWorkspaceWrite();
   }
 
+  if (action === "marketing-refresh") return marketingDraftRequest();
+  if (action === "marketing-review") return marketingDraftRequest({action:"review",id});
+  if (action === "marketing-reject") return marketingDraftRequest({action:"reject",id});
+  if (action === "marketing-approve") {
+    if (window.confirm("Approve this exact draft for internal review only? This will not send, publish or spend money.")) return marketingDraftRequest({action:"approve",id,acknowledged:true});
+    return;
+  }
   if (action === "set-active") return routeToModule(key);
   if (action === "mobile-open") {
     state.mobileOpen = true;
@@ -13418,6 +13471,11 @@ document.addEventListener("submit", (event) => {
   event.preventDefault();
   const formData = new FormData(form);
   const type = form.dataset.form;
+  if (type === "marketing-create") return marketingDraftRequest({action:"create",topic:formData.get("topic"),audience:formData.get("audience"),channel:formData.get("channel")});
+  if (type === "marketing-suppress") {
+    if(window.confirm("Suppress this entire audience from internal draft generation and revoke pending or approved drafts? A separate owner review is required to reverse this.")) return marketingDraftRequest({action:"suppress",audience:formData.get("audience")});
+    return;
+  }
   if (type !== "access-request" && !workspaceWritesReady()) {
     return blockUnavailableWorkspaceWrite();
   }

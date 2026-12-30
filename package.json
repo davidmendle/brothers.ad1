@@ -9,7 +9,7 @@
     "dev": "next dev",
     "build": "node scripts/sync-os-public-assets.mjs && next build",
     "start": "next start",
-    "test": "vitest run tests",
+    "test": "vitest run tests && node --test tests/marketing-draft-queue.node.cjs tests/marketing-draft-http.node.cjs",
     "smoke:os": "node scripts/browser-workflow-smoke.mjs",
     "verify": "pnpm test && pnpm build"
   },
