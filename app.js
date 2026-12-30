@@ -9621,13 +9621,18 @@ function renderMarketingDraftQueue() {
   const ui=marketingDraftView();if(!ui.ownerKey)return "";
   const q=ui.queue, disabled=ui.busy?' disabled':'';
   const controls=q?'<form class="workbench-form" data-form="marketing-create"><label><span>Topic</span><select name="topic" required>'+marketingOptions(q.options.topics)+'</select></label><label><span>Audience (no personal data)</span><select name="audience" required>'+marketingOptions(q.options.audiences,q.suppressions)+'</select></label><label><span>Content format</span><select name="channel" required>'+marketingOptions(q.options.channels)+'</select></label><button type="submit"'+disabled+'>Create internal draft</button></form><form class="workbench-form" data-form="marketing-suppress"><label><span>Suppress an entire audience from draft generation</span><select name="audience" required>'+marketingOptions(q.options.audiences,q.suppressions)+'</select></label><button type="submit"'+disabled+'>Record audience opt-out / suppression</button></form>':"";
+  const candidateCards=(q?.options?.articleCandidates||[]).map(c=>{
+    const existing=q.drafts.some(d=>d.candidateId===c.id), suppressed=q.suppressions.includes(c.audience);
+    const unavailable=ui.busy||existing||suppressed?' disabled':'';
+    return '<article class="module-record-card"><h3>'+escapeHtml(c.title)+'</h3><p>'+escapeHtml(q.options.audiences[c.audience])+' | Public article copy | '+(suppressed?'Audience suppressed':existing?'Already imported':'Available for internal review')+'</p><p>'+escapeHtml(c.body)+'</p><small>'+escapeHtml(c.source)+'<br>'+escapeHtml(c.provenance)+'</small><div class="card-actions"><button type="button" data-action="marketing-import-article" data-id="'+escapeHtml(c.id)+'"'+unavailable+'>Import exact internal draft</button></div></article>';
+  }).join("");
   const cards=(q?.drafts||[]).map(d=>{
     const id=escapeHtml(d.id), status=escapeHtml(d.status);
     const review=d.status==="draft"?'<button type="button" data-action="marketing-review" data-id="'+id+'"'+disabled+'>Request owner review</button>':"";
     const decision=d.status==="review_requested"?'<button type="button" data-action="marketing-approve" data-id="'+id+'"'+disabled+'>Approve internal draft only</button><button type="button" data-action="marketing-reject" data-id="'+id+'"'+disabled+'>Reject</button>':"";
-    return '<article class="module-record-card"><h3>'+escapeHtml(d.title)+'</h3><p>'+status+' | Template draft | No sending</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%">'+escapeHtml(d.body)+'</pre><small>Revision '+q.revision+' | Public source: '+escapeHtml(d.source)+'</small><div class="card-actions">'+review+decision+'</div></article>';
+    return '<article class="module-record-card"><h3>'+escapeHtml(d.title)+'</h3><p>'+status+' | '+(d.generationMode==='curated-public-article'?'Curated public article draft':'Template draft')+' | No sending</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%">'+escapeHtml(d.body)+'</pre><small>Revision '+q.revision+' | Public source: '+escapeHtml(d.source)+(d.provenance?'<br>'+escapeHtml(d.provenance):'')+'</small><div class="card-actions">'+review+decision+'</div></article>';
   }).join("");
-  return '<section class="panel"><div class="panel-head"><div><h2>AI Marketing — internal draft and approval queue</h2><p>Draft generation uses approved public-service templates. External AI providers, sends, ad spend and publishing are disabled. Internal approval is not authorization to dispatch.</p></div><button type="button" data-action="marketing-refresh"'+disabled+'>Refresh secure queue</button></div>'+(ui.error?'<p role="alert">'+escapeHtml(ui.error)+'</p>':'')+(ui.busy?'<p role="status">Reading or saving secure queue…</p>':'')+controls+(q?'<p>Queue revision '+q.revision+' | '+q.drafts.length+' drafts | '+q.suppressions.length+' suppressed audiences | '+q.events.length+' audit events</p><div class="module-record-grid">'+(cards||'<p>No internal drafts yet.</p>')+'</div>':'<p>Load the authenticated server queue to begin.</p>')+'</section>';
+  return '<section class="panel"><div class="panel-head"><div><h2>AI Marketing — internal draft and approval queue</h2><p>Draft generation uses approved public-service templates or curated public-article copy. Local ranking selected destinations only; copy is assistant-authored. External AI providers, sends, ad spend and publishing are disabled. Internal approval is not authorization to dispatch.</p></div><button type="button" data-action="marketing-refresh"'+disabled+'>Refresh secure queue</button></div>'+(ui.error?'<p role="alert">'+escapeHtml(ui.error)+'</p>':'')+(ui.busy?'<p role="status">Reading or saving secure queue…</p>':'')+controls+(candidateCards?'<h3>Public article candidates</h3><div class="module-record-grid">'+candidateCards+'</div>':' ')+(q?'<p>Queue revision '+q.revision+' | '+q.drafts.length+' drafts | '+q.suppressions.length+' suppressed audiences | '+q.events.length+' audit events</p><div class="module-record-grid">'+(cards||'<p>No internal drafts yet.</p>')+'</div>':'<p>Load the authenticated server queue to begin.</p>')+'</section>';
 }
 function renderModuleWorkbench(module) {
   const config = moduleWorkbenchConfig(module);
@@ -13195,6 +13200,7 @@ document.addEventListener("click", (event) => {
   }
 
   if (action === "marketing-refresh") return marketingDraftRequest();
+  if (action === "marketing-import-article") return marketingDraftRequest({action:"importArticle",candidateId:id});
   if (action === "marketing-review") return marketingDraftRequest({action:"review",id});
   if (action === "marketing-reject") return marketingDraftRequest({action:"reject",id});
   if (action === "marketing-approve") {
