@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import marketingDraftQueue from "../lib/marketing-draft-queue.js";
 
 const baseUrl = process.env.BROTHERS_OS_BASE_URL || "http://127.0.0.1:4198";
 const origin = new URL(baseUrl).origin;
@@ -1808,6 +1809,69 @@ async function exerciseRemainingActions(page) {
   await page.waitForSelector(".auth-gate", { timeout: 8000 });
 }
 
+async function testMarketingDraftWorkflow(page, api) {
+  const priorReads = api.getMarketingReadCount();
+  await page.goto(moduleUrl("campaigns"), {waitUntil:"domcontentloaded"});
+  await page.waitForSelector('form[data-form="marketing-create"]');
+  await waitUntil("owner direct marketing deep link", () => api.getMarketingReadCount() === priorReads + 1);
+  const queue = () => api.getMarketingQueue();
+  const action = (name, id) => '[data-action="marketing-' + name + '"][data-id="' + id + '"]';
+  const waitState = async (id, status) => {
+    await waitUntil("marketing " + status, () => queue().drafts.some(d => d.id === id && d.status === status));
+    await page.locator(".module-record-card").filter({hasText:queue().drafts.find(d => d.id === id).title}).filter({hasText:status + " |"}).waitFor({state:"visible"});
+  };
+  const source = "https://www.brothersrestoration.org/blog/commercial-water-losses-reducing-downtime-while-protecting-the-building";
+  const link = page.locator('a[href="' + source + '"]');
+  if (await link.count() !== 1 || await link.getAttribute("target") !== "_blank" || await link.getAttribute("rel") !== "noopener noreferrer") throw new Error("Vetted source link missing safe attributes");
+  await click(page, action("import-article", "commercial-water"));
+  await waitUntil("article import", () => queue().drafts.some(d => d.candidateId === "commercial-water"));
+  const first = queue().drafts.find(d => d.candidateId === "commercial-water");
+  await waitState(first.id, "draft");
+  if (!await page.locator(action("import-article","commercial-water")).isDisabled() || first.source !== source || first.externalSendAllowed !== false || first.modelInvoked !== false) throw new Error("Import failed immutable draft-only candidate check");
+  const revision = queue().revision;
+  const replay = await page.evaluate(async expectedRevision => {
+    const response = await fetch("/api/marketing-drafts", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"importArticle",candidateId:"commercial-water",expectedRevision})});
+    return {status:response.status,...await response.json()};
+  }, revision - 1);
+  if (replay.status !== 200 || !replay.duplicate || queue().revision !== revision || queue().drafts.length !== 1) throw new Error("Marketing duplicate replay changed queue or audit");
+  await click(page, action("review",first.id));
+  await waitState(first.id,"review_requested");
+  page.once("dialog",dialog => dialog.accept());
+  await click(page, action("approve",first.id));
+  await waitState(first.id,"approved_internal");
+  await click(page, action("import-article","soot-surfaces"));
+  await waitUntil("second article import", () => queue().drafts.some(d => d.candidateId === "soot-surfaces"));
+  const second = queue().drafts.find(d => d.candidateId === "soot-surfaces");
+  await waitState(second.id,"draft");
+  await click(page, action("review",second.id));
+  await waitState(second.id,"review_requested");
+  await click(page, action("reject",second.id));
+  await waitState(second.id,"rejected");
+  const form = 'form[data-form="marketing-create"]';
+  await select(page,form+' select[name="topic"]',"water-mitigation");
+  await select(page,form+' select[name="audience"]',"plumbing-referral");
+  await select(page,form+' select[name="channel"]',"social");
+  await click(page,form+' button[type="submit"]');
+  await waitUntil("third template draft", () => queue().drafts.some(d => d.audience === "plumbing-referral"));
+  const third = queue().drafts.find(d => d.audience === "plumbing-referral");
+  await waitState(third.id,"draft");
+  const suppress = 'form[data-form="marketing-suppress"]';
+  await select(page,suppress+' select[name="audience"]',"plumbing-referral");
+  page.once("dialog",dialog => dialog.accept());
+  await click(page,suppress+' button[type="submit"]');
+  await waitState(third.id,"suppressed");
+  await click(page,'[data-action="marketing-refresh"]');
+  await page.locator('[data-action="marketing-refresh"]:not([disabled])').waitFor();
+  const expected = queue();
+  await page.reload({waitUntil:"domcontentloaded"});
+  await page.waitForSelector('form[data-form="marketing-create"]');
+  await waitState(first.id,"approved_internal");
+  await waitState(second.id,"rejected");
+  await waitState(third.id,"suppressed");
+  if (queue().revision !== expected.revision || queue().events.length !== expected.events.length || expected.events.length !== 8 || expected.drafts.some(d => d.externalSendAllowed !== false)) throw new Error("Marketing queue reload/audit invariant failed");
+  results.workflowChecks.push({label:"owner marketing queue",text:"Direct deep link, safe source links, replay dedup, import/review/approve/reject, template/audience suppression and synthetic reload; no external sending"});
+}
+
 async function testEmployeeGoogleSwitch(page, localSmokeApi) {
   await go(page, "team");
   await clickAny(page, 'button[data-action="open-employee-login"]', "open employee Google sign-in");
@@ -2304,6 +2368,9 @@ async function testEmployeePortal(browser) {
       employeeSessionActive = false;
       return json(200, { success: true });
     }
+    if (url.pathname === "/api/marketing-drafts") {
+      return route.fulfill({status:403,contentType:"application/json",headers:{"Cache-Control":"private, no-store"},body:JSON.stringify({success:false,message:"Owner access required."})});
+    }
     return json(404, { success: false, message: `Employee smoke route not configured: ${method} ${url.pathname}` });
   });
 
@@ -2322,6 +2389,14 @@ async function testEmployeePortal(browser) {
   if (/Global Indexes/i.test(secureEmployeeGlobalView || "")) {
     throw new Error("Authenticated worker can open global indexes after a hard reload");
   }
+  // Preserve the established employee navigation flow.
+  if (await page.locator('form[data-form="marketing-create"], [data-action="marketing-import-article"]').count()) throw new Error("Worker rendered owner marketing controls");
+  const denial = await page.evaluate(async () => {
+    const response = await fetch("/api/marketing-drafts");
+    return {status:response.status,cache:response.headers.get("cache-control"),body:await response.json()};
+  });
+  if (denial.status !== 403 || denial.body.queue || denial.cache !== "private, no-store") throw new Error("Worker marketing fixture did not deny private queue");
+  results.workflowChecks.push({label:"worker marketing isolation",text:"Restricted portal has no owner controls; synthetic API denies access without disclosing records"});
   await go(page, "jobs");
   if (await page.locator('form[data-form="job-record"]').count()) {
     throw new Error("Employee portal rendered an owner-level Add Job form");
@@ -2409,6 +2484,8 @@ async function installLocalSmokeApi(context, { adminConfigured = true } = {}) {
   };
   context.on("requestfinished", finishWorkspaceRequest);
   context.on("requestfailed", finishWorkspaceRequest);
+  let marketingQueue = marketingDraftQueue.emptyQueue();
+  let marketingReadCount = 0;
   let workspaceRevision = "owner-revision-0";
   let sessionActive = true;
   const emergencyIncidents = [];
@@ -2588,6 +2665,24 @@ async function installLocalSmokeApi(context, { adminConfigured = true } = {}) {
     if (url.pathname === "/api/auth/session/logout" && method === "POST") {
       sessionActive = false;
       return json(200, { success: true });
+    }
+    if (url.pathname === "/api/marketing-drafts") {
+      const respond = (status, body) => route.fulfill({status,contentType:"application/json",headers:{"Cache-Control":"private, no-store"},body:JSON.stringify(body)});
+      if (!sessionActive) return respond(401,{success:false,message:"Authentication is required."});
+      if (!adminConfigured) return respond(503,{success:false,message:"Durable owner-only marketing storage is unavailable."});
+      if (url.origin !== origin) return respond(403,{success:false,message:"Same-origin JSON access required."});
+      if (method === "GET") {
+        marketingReadCount += 1;
+        return respond(200,{success:true,queue:marketingDraftQueue.publicQueue(marketingQueue)});
+      }
+      if (method === "POST" && request.headers()["content-type"]?.startsWith("application/json") && request.headers()["origin"] === origin) {
+        try {
+          const result = marketingDraftQueue.applyCommand(marketingQueue,request.postDataJSON(),owner.uid);
+          marketingQueue = result.queue;
+          return respond(200,{success:true,changed:result.changed,duplicate:result.duplicate,queue:marketingDraftQueue.publicQueue(marketingQueue)});
+        } catch (error) { return respond(error.statusCode || 503,{success:false,message:error.message}); }
+      }
+      return respond(403,{success:false,message:"Same-origin JSON access required."});
     }
     if (url.pathname === "/api/workspace-state" && method === "GET") {
       workspaceReadCount += 1;
@@ -2936,6 +3031,8 @@ async function installLocalSmokeApi(context, { adminConfigured = true } = {}) {
     getWorkspaceState: () => structuredClone(workspaceState),
     getAccessGrants: () => structuredClone(accessGrants),
     getWorkspaceReadCount: () => workspaceReadCount,
+    getMarketingQueue: () => structuredClone(marketingQueue),
+    getMarketingReadCount: () => marketingReadCount,
     rejectWorkspaceWriteContaining: (marker, message) => { workspaceRejection = { marker, message }; },
     getEmergencyIncidents: () => emergencyIncidents,
     enableTestRadio: () => { emergencySources = [{ id: "test-radio", label: "Test dispatch radio", area: "Local fixture only", streamUrl: `${origin}/smoke-radio.wav` }]; },
@@ -3029,6 +3126,20 @@ let failure;
 try {
 browserServer = await launchSmokeBrowser();
 browser = await chromium.connect(browserServer.wsEndpoint());
+// Isolate marketing hard reloads from the existing workspace request/quiescence ledger.
+const marketingContext = await browser.newContext({viewport:{width:1440,height:900}});
+try {
+  const marketingApi = await installLocalSmokeApi(marketingContext);
+  const marketingPage = await marketingContext.newPage();
+  marketingPage.setDefaultTimeout(20000);
+  const marketingErrors = [];
+  marketingPage.on("pageerror", error => marketingErrors.push(error.message));
+  marketingPage.on("response", response => {
+    if (response.status() >= 400 && new URL(response.url()).pathname === "/api/marketing-drafts") marketingErrors.push("Marketing response " + response.status());
+  });
+  await testMarketingDraftWorkflow(marketingPage, marketingApi);
+  if (marketingErrors.length) throw new Error(marketingErrors.join(" | "));
+} finally { await marketingContext.close(); }
 const context = await browser.newContext({
   viewport: { width: 1440, height: 900 },
   geolocation: { latitude: 42.45, longitude: -73.245 },
