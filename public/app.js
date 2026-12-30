@@ -8047,6 +8047,7 @@ async function submitTicketSignoff(formData) {
 
 function render() {
   const previousMonitor = app.querySelector("[data-emergency-monitor]");
+  marketingDraftView();
   const localPreviewAllowed = state.firebase.ready
     && ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
     && (!state.firebase.enabled || isLocalSmokePreview());
@@ -8083,6 +8084,7 @@ function render() {
   emergencyMonitor.attach(previousMonitor && monitorHost ? previousMonitor : monitorHost);
   if (equipmentMutationBusy) setEquipmentControlsSaving(true);
   if (state.modal) queueMicrotask(activateModalAccessibility);
+  scheduleMarketingDeepLinkLoad(module.key);
 }
 
 function renderAuthGate() {
@@ -9587,7 +9589,7 @@ function renderModuleRecordCard(record, activeModuleKey) {
 }
 
 // Server-backed owner-only draft review. Never stored in browser workspace caches.
-let marketingDraftUi = { ownerKey:"", queue:null, busy:false, error:"" };
+let marketingDraftUi = { ownerKey:"", queue:null, busy:false, error:"", attempted:false, scheduled:false };
 function marketingQueueOwnerKey() {
   const session=state.authSession;
   return session?.roleId === "super_admin" && canDo("viewGlobalIndexes") && session.uid && session.companyId && isModuleAllowedByAccess("campaigns")
@@ -9595,14 +9597,30 @@ function marketingQueueOwnerKey() {
 }
 function marketingDraftView() {
   const ownerKey=marketingQueueOwnerKey();
-  if(marketingDraftUi.ownerKey!==ownerKey) marketingDraftUi={ownerKey,queue:null,busy:false,error:""};
+  if(marketingDraftUi.ownerKey!==ownerKey) marketingDraftUi={ownerKey,queue:null,busy:false,error:"",attempted:false,scheduled:false};
   return marketingDraftUi;
 }
+function scheduleMarketingDeepLinkLoad(moduleKey) {
+  const ui=marketingDraftView();
+  if(moduleKey!=="campaigns" || !state.authChecked || state.authLoading || !ui.ownerKey || ui.queue || ui.busy || ui.attempted || ui.scheduled) return;
+  ui.scheduled=true;
+  queueMicrotask(()=>{
+    ui.scheduled=false;
+    if(marketingDraftView()!==ui || state.activeKey!=="campaigns" || state.authLoading || !state.authChecked || ui.queue || ui.busy || ui.attempted) return;
+    marketingDraftRequest();
+  });
+}
+function marketingSourceLink(source, candidates=[]) {
+  const value=String(source||"");
+  const known=value==="https://www.brothersrestoration.org/" || (Array.isArray(candidates) && candidates.some(c=>c.source===value) && /^https:\/\/www\.brothersrestoration\.org\/blog\/[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value));
+  if(!known) return escapeHtml(value);
+  return '<a href="'+escapeHtml(value)+'" target="_blank" rel="noopener noreferrer">'+escapeHtml(value)+' (opens in a new tab)</a>';
+}
 async function marketingDraftRequest(command=null) {
-  const ui=marketingDraftView(); if(!ui.ownerKey || ui.busy) return;
+  const ui=marketingDraftView(); if(!ui.ownerKey || ui.busy || !state.authChecked || state.authLoading) return;
   const ownerKey=ui.ownerKey;
   if(command && !ui.queue) return;
-  ui.busy=true;ui.error="";render();
+  ui.attempted=true;ui.busy=true;ui.error="";render();
   try {
     const result=await apiRequest("/api/marketing-drafts",command?{method:"POST",body:JSON.stringify({...command,expectedRevision:ui.queue.revision})}:{method:"GET",cache:"no-store"});
     if(marketingQueueOwnerKey()!==ownerKey || marketingDraftUi!==ui) return;
@@ -9624,13 +9642,13 @@ function renderMarketingDraftQueue() {
   const candidateCards=(q?.options?.articleCandidates||[]).map(c=>{
     const existing=q.drafts.some(d=>d.candidateId===c.id), suppressed=q.suppressions.includes(c.audience);
     const unavailable=ui.busy||existing||suppressed?' disabled':'';
-    return '<article class="module-record-card"><h3>'+escapeHtml(c.title)+'</h3><p>'+escapeHtml(q.options.audiences[c.audience])+' | Public article copy | '+(suppressed?'Audience suppressed':existing?'Already imported':'Available for internal review')+'</p><p>'+escapeHtml(c.body)+'</p><small>'+escapeHtml(c.source)+'<br>'+escapeHtml(c.provenance)+'</small><div class="card-actions"><button type="button" data-action="marketing-import-article" data-id="'+escapeHtml(c.id)+'"'+unavailable+'>Import exact internal draft</button></div></article>';
+    return '<article class="module-record-card"><h3>'+escapeHtml(c.title)+'</h3><p>'+escapeHtml(q.options.audiences[c.audience])+' | Public article copy | '+(suppressed?'Audience suppressed':existing?'Already imported':'Available for internal review')+'</p><p>'+escapeHtml(c.body)+'</p><small>'+marketingSourceLink(c.source,q.options.articleCandidates)+'<br>'+escapeHtml(c.provenance)+'</small><div class="card-actions"><button type="button" data-action="marketing-import-article" data-id="'+escapeHtml(c.id)+'"'+unavailable+'>Import exact internal draft</button></div></article>';
   }).join("");
   const cards=(q?.drafts||[]).map(d=>{
     const id=escapeHtml(d.id), status=escapeHtml(d.status);
     const review=d.status==="draft"?'<button type="button" data-action="marketing-review" data-id="'+id+'"'+disabled+'>Request owner review</button>':"";
     const decision=d.status==="review_requested"?'<button type="button" data-action="marketing-approve" data-id="'+id+'"'+disabled+'>Approve internal draft only</button><button type="button" data-action="marketing-reject" data-id="'+id+'"'+disabled+'>Reject</button>':"";
-    return '<article class="module-record-card"><h3>'+escapeHtml(d.title)+'</h3><p>'+status+' | '+(d.generationMode==='curated-public-article'?'Curated public article draft':'Template draft')+' | No sending</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%">'+escapeHtml(d.body)+'</pre><small>Revision '+q.revision+' | Public source: '+escapeHtml(d.source)+(d.provenance?'<br>'+escapeHtml(d.provenance):'')+'</small><div class="card-actions">'+review+decision+'</div></article>';
+    return '<article class="module-record-card"><h3>'+escapeHtml(d.title)+'</h3><p>'+status+' | '+(d.generationMode==='curated-public-article'?'Curated public article draft':'Template draft')+' | No sending</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%">'+escapeHtml(d.body)+'</pre><small>Revision '+q.revision+' | Public source: '+marketingSourceLink(d.source,q.options.articleCandidates)+(d.provenance?'<br>'+escapeHtml(d.provenance):'')+'</small><div class="card-actions">'+review+decision+'</div></article>';
   }).join("");
   return '<section class="panel"><div class="panel-head"><div><h2>AI Marketing — internal draft and approval queue</h2><p>Draft generation uses approved public-service templates or curated public-article copy. Local ranking selected destinations only; copy is assistant-authored. External AI providers, sends, ad spend and publishing are disabled. Internal approval is not authorization to dispatch.</p></div><button type="button" data-action="marketing-refresh"'+disabled+'>Refresh secure queue</button></div>'+(ui.error?'<p role="alert">'+escapeHtml(ui.error)+'</p>':'')+(ui.busy?'<p role="status">Reading or saving secure queue…</p>':'')+controls+(candidateCards?'<h3>Public article candidates</h3><div class="module-record-grid">'+candidateCards+'</div>':' ')+(q?'<p>Queue revision '+q.revision+' | '+q.drafts.length+' drafts | '+q.suppressions.length+' suppressed audiences | '+q.events.length+' audit events</p><div class="module-record-grid">'+(cards||'<p>No internal drafts yet.</p>')+'</div>':'<p>Load the authenticated server queue to begin.</p>')+'</section>';
 }
